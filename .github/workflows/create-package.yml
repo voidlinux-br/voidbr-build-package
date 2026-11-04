@@ -1,7 +1,7 @@
 #  create-package.yml
 #  Created: 2024/09/15 - 08:10
 #  Altered: qui 19 fev 2026 21:40:30 -04
-#  Updated: qua 28 out 2026 18:33:49 -04
+#  Updated: ter 03 nov 2026 23:02:21 -04
 #
 #  Copyright (c) 2024-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -127,6 +127,11 @@ env:
   TARGET_REPOSITORY: "${{ github.event_name == 'workflow_dispatch' && inputs.repository || github.event.client_payload.repository }}"
   ISO_DISTRONAME: "voidbr"
   STARTED_BY_USER: "${{ github.event.client_payload.triggered_by || github.actor }}"
+  # commit que disparou o build (vem do trigger-package.yml; no disparo
+  # manual fica vazio e o step de build preenche a partir do checkout)
+  COMMIT_SHA: "${{ github.event.client_payload.sha }}"
+  COMMIT_REF: "${{ github.event.client_payload.ref }}"
+  COMMIT_MSG: "${{ github.event.client_payload.commit_message }}"
   TRIGGERED_BY_USER: "${{ github.triggering_actor }}"
   FULL_PACKAGE_NAME: ''
   REPO_DIR: /voidrepo/void-mirror/extra
@@ -151,7 +156,7 @@ jobs:
       - name: Preparar helpers e notificar inicio
         shell: bash
         run: |
-          START_TIME=$(date +"%Y-%m-%d %H:%M:%S")
+          START_TIME=$(TZ='<-04>4' date +"%d/%m/%Y %H:%M")
           echo "START_TIME=$START_TIME"           >> "$GITHUB_ENV"
           echo "START_TIMESTAMP=$(date +%s)"      >> "$GITHUB_ENV"
           export START_TIME
@@ -175,18 +180,51 @@ jobs:
             printf -v line "%*s" "$nsize" && echo -e "${blue}${line// /$char}${reset}"
           }
 
+          # escapa &, < e > para o parse_mode=HTML do Telegram
+          html_escape() {
+            local s=$1
+            # replacement entre aspas: no bash 5.2+ um & solto vira o texto casado
+            s=${s//&/"&amp;"} s=${s//</"&lt;"} s=${s//>/"&gt;"}
+            printf '%s' "$s"
+          }
+
+          # tempo decorrido desde o timestamp $1 (padrao: inicio do job)
+          fmt_duration() {
+            local t0=${1:-$START_TIMESTAMP}
+            [[ -n $t0 ]] || { printf '?'; return; }
+            local s=$(( $(date +%s) - t0 ))
+            if (( s >= 60 )); then
+              printf '%dm %02ds' $((s / 60)) $((s % 60))
+            else
+              printf '%ds' "$s"
+            fi
+          }
+
+          # nome curto do pacote (VoidLinuxBR/voidbr-umbriel -> voidbr-umbriel)
+          pkg_short() { printf '%s' "${PKGNAME:-${TARGET_REPOSITORY##*/}}"; }
+
+          # link para o perfil de quem disparou
+          tg_user() {
+            printf '<a href="https://github.com/%s">%s</a>' "$STARTED_BY_USER" "$(html_escape "$STARTED_BY_USER")"
+          }
+
+          # "👤 usuario · 🔖 commit · 🌿 branch" (commit/branch so se existirem)
+          tg_origin() {
+            local line="👤 $(tg_user)"
+            [[ -n $COMMIT_SHA ]] && line+=" · 🔖 <a href=\"https://github.com/${TARGET_REPOSITORY}/commit/${COMMIT_SHA}\"><code>${COMMIT_SHA:0:7}</code></a>"
+            [[ -n $COMMIT_REF ]] && line+=" · 🌿 $(html_escape "$COMMIT_REF")"
+            printf '%s' "$line"
+          }
+
+          # send_telegram_msg <html>
+          # envia para os grupos DEV e BR com botoes para o job e o commit
           send_telegram_msg() {
-            local link_action="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            local MESSAGE="${GITHUB_WORKFLOW} - $1
-          <a href=\"${link_action}\">▶ Job #${GITHUB_RUN_NUMBER}</a>
-          <pre>
-          Triggered     : ${STARTED_BY_USER}
-          Inicio        : ${START_TIME}
-          Distroname    : ${ISO_DISTRONAME}
-          Release       : ${FULL_PACKAGE_NAME}
-          Tmate         : ${DEBUG}
-          Package Name  : ${TARGET_REPOSITORY}
-          </pre>"
+            local MESSAGE=$1
+            local run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            local buttons="[{\"text\":\"🔗 Job #${GITHUB_RUN_NUMBER}\",\"url\":\"${run_url}\"}"
+            [[ -n $COMMIT_SHA ]] && buttons+=",{\"text\":\"🔖 Commit ${COMMIT_SHA:0:7}\",\"url\":\"https://github.com/${TARGET_REPOSITORY}/commit/${COMMIT_SHA}\"}"
+            buttons+="]"
+            local markup="{\"inline_keyboard\":[${buttons}]}"
 
             echo -e "${green}$(sed 's/<[^>]*>//g' <<< "$MESSAGE")${reset}"
 
@@ -200,13 +238,23 @@ jobs:
                 -d chat_id="$chat" \
                 ${thread:+-d message_thread_id="$thread"} \
                 --data-urlencode text="$MESSAGE" \
+                --data-urlencode reply_markup="$markup" \
+                -d link_preview_options='{"is_disabled":true}' \
                 -d parse_mode="HTML" || true
             done
           }
           EOF
 
           source /tmp/send_telegram_message.sh
-          send_telegram_msg "🚀 <b>[step 1/3] - Iniciando construcao do pacote $TARGET_REPOSITORY</b>"
+          msg_text="🚀 <b>Construindo $(pkg_short)</b> · <code>1/3</code>
+          $(tg_origin)"
+          [[ -n $COMMIT_MSG ]] && msg_text+="
+          <blockquote>$(html_escape "$COMMIT_MSG")</blockquote>"
+          msg_text+="
+          🕒 Início: ${START_TIME}"
+          [[ $DEBUG == true ]] && msg_text+="
+          🐞 Sessão tmate ativa"
+          send_telegram_msg "$msg_text"
 
       # atualiza xbps/pkgmake e garante o locale pt_BR (o cache do xbps vem
       # do volume /voidrepo/xbps-cache, entao so baixa o que mudou)
@@ -296,10 +344,21 @@ jobs:
       # gera o .xbps em $REPO_DIR; falha se o pkgmake der erro ou se nenhum
       # pacote novo aparecer (evita publicar um pacote antigo por engano)
       - name: Build pkg ${{ env.TARGET_REPOSITORY }}
+        id: build
         shell: bash
         run: |
           source /tmp/send_telegram_message.sh
+          # disparo manual: pega o commit do checkout
+          if [[ -z $COMMIT_SHA ]]; then
+            COMMIT_SHA=$(git -C pkgmake log -1 --format=%H 2>/dev/null)
+            COMMIT_REF=$(git -C pkgmake rev-parse --abbrev-ref HEAD 2>/dev/null)
+            export COMMIT_SHA COMMIT_REF
+            echo "COMMIT_SHA=$COMMIT_SHA" >> "$GITHUB_ENV"
+            echo "COMMIT_REF=$COMMIT_REF" >> "$GITHUB_ENV"
+          fi
+
           cd pkgmake/pkgfile
+          BUILD_START=$(date +%s)
           pkgver=$(date +%Y%m%d)
           pkgrel=$(date +%H%M)
           export pkgver pkgrel
@@ -311,28 +370,40 @@ jobs:
           if ! pkgmake -s \
             --packager "$PKGMAKE_PACKAGER" \
             --pkgdest "$REPO_DIR"; then
-            send_telegram_msg "❌ <b>[step 2/3] - Falha ao construir pacote (pkgmake retornou erro)</b>"
+            send_telegram_msg "❌ <b>Falha ao construir $(pkg_short)</b> · <code>2/3</code>
+          <blockquote>pkgmake retornou erro</blockquote>
+          $(tg_origin) · ⏱ $(fmt_duration)"
             exit 1
           fi
 
           # 2) confere se saiu um .xbps NOVO (mais novo que o marker)
           source PKGFILE
+          PKGNAME=$pkgname
+          export PKGNAME
+          echo "PKGNAME=$PKGNAME" >> "$GITHUB_ENV"
           FULL_PACKAGE_NAME=$(find "$REPO_DIR" -maxdepth 1 -type f \
             -name "${pkgname}-*.xbps" -newer "$marker" -printf '%T@ %p\n' \
             | sort -rn | head -n1 | cut -d' ' -f2-)
           export FULL_PACKAGE_NAME
 
           if [[ -z $FULL_PACKAGE_NAME ]]; then
-            send_telegram_msg "❌ <b>[step 2/3] - pkgmake terminou, mas nenhum pacote novo de ${pkgname} foi gerado</b>"
+            send_telegram_msg "❌ <b>Falha ao construir $(pkg_short)</b> · <code>2/3</code>
+          <blockquote>pkgmake terminou, mas nenhum .xbps novo foi gerado</blockquote>
+          $(tg_origin) · ⏱ $(fmt_duration)"
             exit 1
           fi
 
           echo "FULL_PACKAGE_NAME=$FULL_PACKAGE_NAME" >> "$GITHUB_ENV"
-          send_telegram_msg "✅ <b>[step 2/3] - Pacote construido</b>"
+          pkg_size=$(numfmt --to=iec-i --suffix=B "$(stat -c %s "$FULL_PACKAGE_NAME")" 2>/dev/null \
+            || du -h "$FULL_PACKAGE_NAME" | cut -f1)
+          send_telegram_msg "📦 <b>Pacote construído</b> · <code>2/3</code>
+          <code>$(html_escape "${FULL_PACKAGE_NAME##*/}")</code>
+          💾 ${pkg_size} · ⏱ build em $(fmt_duration "$BUILD_START")"
 
       # mesma sequencia usada localmente: reindexa o repodata, gera o indice
       # do xlocate e empurra o repositorio para a Hostinger (organizacao void)
       - name: Sincronizar pacote com repositorio remoto
+        id: sync
         shell: bash
         run: |
           cd "$REPO_DIR"
@@ -356,11 +427,26 @@ jobs:
         shell: bash
         run: |
           source /tmp/send_telegram_message.sh
-          send_telegram_msg "✅ <b>[step 3/3] - Build finalizado com sucesso!</b>"
+          send_telegram_msg "✅ <b>$(pkg_short) publicado no repositório</b> · <code>3/3</code>
+          ⏱ Tempo total: $(fmt_duration) · por $(tg_user)
+          Para atualizar: <code>sudo xbps-install -Su $(pkg_short)</code>"
 
+      # falha no build ja foi notificada no proprio step (com o motivo);
+      # aqui so falhas de publicacao ou de preparacao
       - name: Notificar erro
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.build.outcome != 'failure' }}
         shell: bash
+        env:
+          SYNC_OUTCOME: ${{ steps.sync.outcome }}
         run: |
           source /tmp/send_telegram_message.sh
-          send_telegram_msg "❌ <b>[step 3/3] - Falha no build. Verifique os logs.</b>"
+          if [[ $SYNC_OUTCOME == failure ]]; then
+            titulo="Falha ao publicar $(pkg_short)" passo="3/3"
+            motivo="reindex ou sincronização com o repositório remoto falhou"
+          else
+            titulo="Falha ao preparar o build de $(pkg_short)" passo="1/3"
+            motivo="erro antes do pkgmake (ferramentas, chaves ou checkout)"
+          fi
+          send_telegram_msg "❌ <b>${titulo}</b> · <code>${passo}</code>
+          <blockquote>${motivo}</blockquote>
+          $(tg_origin) · ⏱ $(fmt_duration)"
