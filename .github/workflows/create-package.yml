@@ -1,7 +1,7 @@
 #  create-package.yml
 #  Created: 2024/09/15 - 08:10
 #  Altered: qui 19 fev 2026 21:40:30 -04
-#  Updated: ter 03 nov 2026 23:42:33 -04
+#  Updated: ter 03 nov 2026 23:53:24 -04
 #
 #  Copyright (c) 2024-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -158,8 +158,9 @@ jobs:
         run: |
           START_TIME=$(TZ='<-04>4' date +"%d/%m/%Y %H:%M")
           echo "START_TIME=$START_TIME"           >> "$GITHUB_ENV"
-          echo "START_TIMESTAMP=$(date +%s)"      >> "$GITHUB_ENV"
-          export START_TIME
+          START_TIMESTAMP=$(date +%s)
+          echo "START_TIMESTAMP=$START_TIMESTAMP" >> "$GITHUB_ENV"
+          export START_TIME START_TIMESTAMP
 
           cat << 'EOF' > /tmp/send_telegram_message.sh
           export TERM=${TERM:-xterm}
@@ -216,6 +217,46 @@ jobs:
             printf '%s' "$line"
           }
 
+          # corta $1 em $2 caracteres (padrao 45) com "…"; iconv -c remove
+          # qualquer byte UTF-8 partido, que faria o Telegram recusar (400)
+          tg_cut() {
+            local LC_ALL=C.UTF-8 s=$1 n=${2:-45}
+            if (( ${#s} > n )); then
+              s=${s:0:n}
+              s="${s%"${s##*[![:space:]]}"}…"
+            fi
+            printf '%s' "$s" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || printf '%s' "$s"
+          }
+
+          # "📦 nome-versao · tamanho" do .xbps gerado (sem .<arch>.xbps)
+          tg_pkgline() {
+            local f=$FULL_PACKAGE_NAME name size
+            [[ -n $f && -f $f ]] || { printf '📦 aguardando o pkgmake'; return; }
+            name=${f##*/} name=${name%.*.xbps}
+            size=$(numfmt --to=iec-i --suffix=B "$(stat -c %s "$f")" 2>/dev/null \
+              || du -h "$f" | cut -f1)
+            printf '📦 <code>%s</code> · %s' "$(html_escape "$name")" "$size"
+          }
+
+          # tg_notify <icone> <etapa> <status> [detalhe]
+          # molde unico de 5 linhas para todas as mensagens:
+          #   <icone> <pacote> · n/3 · <status>
+          #   👤 usuario · 🔖 commit · 🌿 branch
+          #   📝 mensagem do commit (cortada)
+          #   <detalhe>  (padrao: linha do pacote)
+          #   🕒 inicio · ⏱ duracao [· 🐞 tmate]
+          tg_notify() {
+            local icon=$1 step=$2 status=$3 detail=${4:-$(tg_pkgline)}
+            local commit_line="📝 —" time_line="🕒 ${START_TIME} · ⏱ $(fmt_duration)"
+            [[ -n $COMMIT_MSG ]] && commit_line="📝 $(html_escape "$(tg_cut "$COMMIT_MSG")")"
+            [[ $DEBUG == true ]] && time_line+=" · 🐞 tmate"
+            send_telegram_msg "${icon} <b>$(pkg_short)</b> · <code>${step}/3</code> · ${status}
+          $(tg_origin)
+          ${commit_line}
+          ${detail}
+          ${time_line}"
+          }
+
           # send_telegram_msg <html>
           # envia para os grupos DEV e BR com botoes para o job e o commit
           send_telegram_msg() {
@@ -246,15 +287,7 @@ jobs:
           EOF
 
           source /tmp/send_telegram_message.sh
-          msg_text="🚀 <b>Construindo $(pkg_short)</b> · <code>1/3</code>
-          $(tg_origin)"
-          [[ -n $COMMIT_MSG ]] && msg_text+="
-          <blockquote>$(html_escape "$COMMIT_MSG")</blockquote>"
-          msg_text+="
-          🕒 Início: ${START_TIME}"
-          [[ $DEBUG == true ]] && msg_text+="
-          🐞 Sessão tmate ativa"
-          send_telegram_msg "$msg_text"
+          tg_notify "🚀" 1 "Construindo"
 
       # atualiza xbps/pkgmake e garante o locale pt_BR (o cache do xbps vem
       # do volume /voidrepo/xbps-cache, entao so baixa o que mudou)
@@ -352,13 +385,14 @@ jobs:
           if [[ -z $COMMIT_SHA ]]; then
             COMMIT_SHA=$(git -C pkgmake log -1 --format=%H 2>/dev/null)
             COMMIT_REF=$(git -C pkgmake rev-parse --abbrev-ref HEAD 2>/dev/null)
-            export COMMIT_SHA COMMIT_REF
+            COMMIT_MSG=$(git -C pkgmake log -1 --format=%s 2>/dev/null)
+            export COMMIT_SHA COMMIT_REF COMMIT_MSG
             echo "COMMIT_SHA=$COMMIT_SHA" >> "$GITHUB_ENV"
             echo "COMMIT_REF=$COMMIT_REF" >> "$GITHUB_ENV"
+            echo "COMMIT_MSG=$COMMIT_MSG" >> "$GITHUB_ENV"
           fi
 
           cd pkgmake/pkgfile
-          BUILD_START=$(date +%s)
           pkgver=$(date +%Y%m%d)
           pkgrel=$(date +%H%M)
           export pkgver pkgrel
@@ -370,9 +404,7 @@ jobs:
           if ! pkgmake -s \
             --packager "$PKGMAKE_PACKAGER" \
             --pkgdest "$REPO_DIR"; then
-            send_telegram_msg "❌ <b>Falha ao construir $(pkg_short)</b> · <code>2/3</code>
-          <blockquote>pkgmake retornou erro</blockquote>
-          $(tg_origin) · ⏱ $(fmt_duration)"
+            tg_notify "❌" 2 "Falhou" "⚠️ pkgmake retornou erro"
             exit 1
           fi
 
@@ -387,18 +419,12 @@ jobs:
           export FULL_PACKAGE_NAME
 
           if [[ -z $FULL_PACKAGE_NAME ]]; then
-            send_telegram_msg "❌ <b>Falha ao construir $(pkg_short)</b> · <code>2/3</code>
-          <blockquote>pkgmake terminou, mas nenhum .xbps novo foi gerado</blockquote>
-          $(tg_origin) · ⏱ $(fmt_duration)"
+            tg_notify "❌" 2 "Falhou" "⚠️ pkgmake não gerou um .xbps novo"
             exit 1
           fi
 
           echo "FULL_PACKAGE_NAME=$FULL_PACKAGE_NAME" >> "$GITHUB_ENV"
-          pkg_size=$(numfmt --to=iec-i --suffix=B "$(stat -c %s "$FULL_PACKAGE_NAME")" 2>/dev/null \
-            || du -h "$FULL_PACKAGE_NAME" | cut -f1)
-          send_telegram_msg "📦 <b>Pacote construído</b> · <code>2/3</code>
-          <code>$(html_escape "${FULL_PACKAGE_NAME##*/}")</code>
-          💾 ${pkg_size} · ⏱ build em $(fmt_duration "$BUILD_START")"
+          tg_notify "📦" 2 "Construído"
 
       # mesma sequencia usada localmente: reindexa o repodata, gera o indice
       # do xlocate e empurra o repositorio para a Hostinger (organizacao void)
@@ -427,9 +453,7 @@ jobs:
         shell: bash
         run: |
           source /tmp/send_telegram_message.sh
-          send_telegram_msg "✅ <b>$(pkg_short) publicado no repositório</b> · <code>3/3</code>
-          ⏱ Tempo total: $(fmt_duration) · por $(tg_user)
-          Para atualizar: <code>sudo xbps-install -Su $(pkg_short)</code>"
+          tg_notify "✅" 3 "Publicado"
 
       # falha no build ja foi notificada no proprio step (com o motivo);
       # aqui so falhas de publicacao ou de preparacao
@@ -441,12 +465,7 @@ jobs:
         run: |
           source /tmp/send_telegram_message.sh
           if [[ $SYNC_OUTCOME == failure ]]; then
-            titulo="Falha ao publicar $(pkg_short)" passo="3/3"
-            motivo="reindex ou sincronização com o repositório remoto falhou"
+            tg_notify "❌" 3 "Falhou" "⚠️ falha ao publicar no repositório remoto"
           else
-            titulo="Falha ao preparar o build de $(pkg_short)" passo="1/3"
-            motivo="erro antes do pkgmake (ferramentas, chaves ou checkout)"
+            tg_notify "❌" 1 "Falhou" "⚠️ falha antes do pkgmake (ferramentas/checkout)"
           fi
-          send_telegram_msg "❌ <b>${titulo}</b> · <code>${passo}</code>
-          <blockquote>${motivo}</blockquote>
-          $(tg_origin) · ⏱ $(fmt_duration)"
