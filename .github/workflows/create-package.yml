@@ -1,7 +1,7 @@
 #  create-package.yml
 #  Created: 2024/09/15 - 08:10
 #  Altered: qui 19 fev 2026 21:40:30 -04
-#  Updated: ter 03 nov 2026 23:02:21 -04
+#  Updated: ter 03 nov 2026 23:40:16 -04
 #
 #  Copyright (c) 2024-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -263,7 +263,7 @@ jobs:
         run: |
           rm -f /etc/xbps.d/0{2..9}-* || true
           xbps-install -Syu xbps || true
-          xbps-install -uy void-utils voidbr-pkgmake tmate openssh git glibc-locales shfmt || true
+          xbps-install -uy voidbr-utils voidbr-pkgmake tmate openssh git glibc-locales shfmt || true
 
           # so gera o locale se ainda nao existir na imagem
           if ! locale -a 2>/dev/null | grep -qi '^pt_BR\.utf-\?8$'; then
