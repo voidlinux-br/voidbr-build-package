@@ -1,7 +1,7 @@
 #  create-package.yml
 #  Created: 2024/09/15 - 08:10
 #  Altered: qui 19 fev 2026 21:40:30 -04
-#  Updated: ter 03 nov 2026 23:53:24 -04
+#  Updated: qui 10 dez 2026 14:48:46 -04
 #
 #  Copyright (c) 2024-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -298,6 +298,16 @@ jobs:
           xbps-install -Syu --ignore-file-conflicts xbps || true
           xbps-install -uy --ignore-file-conflicts voidbr-utils voidbr-pkgmake tmate openssh git glibc-locales shfmt || true
 
+          # chili-gitrepo traz o chili-make-repo (publica nos mirrors). Em linha
+          # propria: a primeira instala se faltar, a segunda atualiza se ja tiver.
+          xbps-install -y --ignore-file-conflicts chili-gitrepo || true
+          xbps-install -uy --ignore-file-conflicts chili-gitrepo || true
+          # sem ele a publicacao falharia so no fim: para ja aqui, com a mensagem certa
+          command -v chili-make-repo >/dev/null || {
+            echo "::error::chili-make-repo nao encontrado (pacote chili-gitrepo)"
+            exit 1
+          }
+
           # so gera o locale se ainda nao existir na imagem
           if ! locale -a 2>/dev/null | grep -qi '^pt_BR\.utf-\?8$'; then
             echo "pt_BR.UTF-8 UTF-8" > /etc/default/libc-locales
@@ -440,7 +450,7 @@ jobs:
           # indice do xlocate, depois do reindex (ele le o repodata);
           # nao bloqueia a publicacao se falhar
           if command -v voidbr-xlocate-index >/dev/null; then
-            voidbr-xlocate-index || echo "::warning::voidbr-xlocate-index falhou"
+            voidbr-xlocate-index "$REPO_DIR" || echo "::warning::voidbr-xlocate-index falhou"
           else
             echo "::warning::voidbr-xlocate-index nao encontrado no container"
           fi
